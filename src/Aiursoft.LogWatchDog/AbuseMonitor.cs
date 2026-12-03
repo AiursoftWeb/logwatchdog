@@ -256,6 +256,7 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
                 ReportId = Guid.NewGuid(), Level = impact.Any(x => x.Confirmed) ? "sev2" : "sev3", Title = Title(findings, impact),
                 Content = Describe(observation, findings, impact), OccurredAtUtc = observation.Through.AddMinutes(-window),
                 InvestigateUrl = sites.Length > 0 ? $"https://{sites[0]}" : null,
+                ReferenceUrl = "https://worknote.aiursoft.com/AlertRunbooks/CaddyHttpAndTrafficAnomalies.html",
                 Metadata = new JObject { ["source"] = settings.AbuseSource, ["server"] = settings.Server,
                     ["scope"] = store.Scope, ["kind"] = "request-abuse", ["evidence"] = Evidence(observation, findings, impact) }
             };
