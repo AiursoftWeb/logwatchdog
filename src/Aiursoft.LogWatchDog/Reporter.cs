@@ -72,6 +72,7 @@ internal sealed class Reporter(AlertCenterApiClient api, Settings settings, Stat
                     "The fifteen-minute error rate exceeded the sev3 threshold for three consecutive checks."),
                 OccurredAtUtc = sample.Through.AddMinutes(-15),
                 InvestigateUrl = $"https://{host}",
+                ReferenceUrl = "https://worknote.aiursoft.com/AlertRunbooks/CaddyHttpAndTrafficAnomalies.html",
                 Metadata = new JObject { ["source"] = settings.Source, ["host"] = host, ["server"] = settings.Server, ["policy"] = JObject.FromObject(policy) }
             }).WaitAsync(ct);
             incident = (await api.GetIncidentAsync(response.IncidentId).WaitAsync(ct)).Incident;
