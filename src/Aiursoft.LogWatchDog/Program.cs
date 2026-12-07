@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net.Sockets;
 using Aiursoft.AlertCenter.SDK;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -36,6 +37,7 @@ internal static class Program
         builder.Services.AddSingleton<StateStore>();
         builder.Services.AddSingleton<History>();
         builder.Services.AddScoped<RequestLog>();
+        builder.Services.AddScoped<IAbuseLog>(sp => sp.GetRequiredService<RequestLog>());
         builder.Services.AddScoped<Reporter>();
         builder.Services.AddAlertCenterSdk(settings.AlertCenterUrl, settings.AlertCenterKey);
         builder.Services.AddHostedService<Scanner>();
@@ -97,7 +99,8 @@ internal sealed record Settings(string Server, string[] Hosts, string Connection
             AbuseExcludedSources = (Environment.GetEnvironmentVariable("HTTP_ABUSE_EXCLUDED_SOURCE_CIDRS") ?? "")
                 .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
                 .Select(x => System.Net.IPNetwork.TryParse(x, out var network) &&
-                    (network.BaseAddress.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6 || network.PrefixLength <= 64)
+                    (network.BaseAddress.AddressFamily == AddressFamily.InterNetwork && network.PrefixLength <= 24 ||
+                     network.BaseAddress.AddressFamily == AddressFamily.InterNetworkV6 && network.PrefixLength <= 64)
                     ? network : throw new InvalidOperationException("Invalid HTTP_ABUSE_EXCLUDED_SOURCE_CIDRS.")).ToArray()
         };
     }

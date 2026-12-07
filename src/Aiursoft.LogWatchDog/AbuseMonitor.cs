@@ -33,9 +33,33 @@ internal sealed class AbuseStore(Settings settings)
             if (_state != null) return _state;
             var state = File.Exists(PathName) ? System.Text.Json.JsonSerializer.Deserialize<AbuseState>(File.ReadAllBytes(PathName))
                 ?? throw new InvalidDataException("Invalid abuse state.") : new AbuseState { Scope = Scope };
+            MigrateLegacySubjects(state);
             if (state.Scope != Scope || state.Subjects.Concat(state.Suppressed).Any(x => !AbuseSources.Included(x, settings)))
                 throw new InvalidDataException("Abuse state scope changed; retain and reconcile existing incidents first.");
             return _state = state;
+        }
+    }
+    private static void MigrateLegacySubjects(AbuseState state)
+    {
+        state.Subjects = state.Subjects.Select(AbuseSources.NormalizeLegacy).ToHashSet(StringComparer.Ordinal);
+        state.Suppressed = state.Suppressed.Select(AbuseSources.NormalizeLegacy).ToHashSet(StringComparer.Ordinal);
+        foreach (var delivery in state.Outbox)
+        {
+            delivery.Subjects = delivery.Subjects.Select(AbuseSources.NormalizeLegacy).ToHashSet(StringComparer.Ordinal);
+            if (string.IsNullOrWhiteSpace(delivery.Payload)) continue;
+            var request = JsonConvert.DeserializeObject<CreateIncidentRequest>(delivery.Payload);
+            if (request?.Metadata?["evidence"] is not JObject evidence) continue;
+            if (evidence["subjects"]?.ToObject<string[]>() is { } subjects)
+                evidence["subjects"] = JArray.FromObject(subjects.Select(AbuseSources.NormalizeLegacy).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
+            if (evidence["sources"] is JArray sources)
+            {
+                foreach (var item in sources.OfType<JObject>())
+                {
+                    if (item.Value<string>("prefix") is { } prefix)
+                        item["prefix"] = AbuseSources.NormalizeLegacy(prefix);
+                }
+            }
+            delivery.Payload = JsonConvert.SerializeObject(request);
         }
     }
     internal void Save()
@@ -89,32 +113,46 @@ internal sealed class AbuseDelivery
     public HashSet<string> Subjects { get; set; } = new(StringComparer.Ordinal);
 }
 
-internal sealed record AbuseFinding(AbuseSample Sample, string Reason, AbusePaths? Paths);
+internal sealed record AbuseFinding(AbuseSample Sample, string Reason, AbusePaths? Paths, IReadOnlyList<AbusePath> MatchedPaths);
 
-internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings, AbuseStore store, RequestLog db,
+internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings, AbuseStore store, IAbuseLog db,
     TimeProvider clock, ILogger<AbuseReporter> log)
 {
+    private const string FloodReason = "high request volume";
+    private const string SubnetVampire30Reason = "subnet repeated same-path downloads";
+    private const string Loop30Reason = "repeated same-path downloads";
+    private const string SlowSubnetVampire60Reason = "persistent subnet same-path downloads";
+
     internal async Task Scan(AbuseObservation observation, long minute, CancellationToken ct)
     {
         observation.Validate(clock.GetUtcNow());
         var state = store.State;
         foreach (var prefix in state.Suppressed.Where(x => observation.For(x).Recovered).ToArray()) state.Suppressed.Remove(prefix);
         store.Retain(observation.Samples.Keys);
-        var slow = observation.Samples.Values.Where(x => x.Slow(20) && !state.Suppressed.Contains(x.Prefix)).Select(x => x.Prefix).ToArray();
-        var longer = observation.Samples.Values.Where(x => x.Slow(60) && !state.Suppressed.Contains(x.Prefix)).Select(x => x.Prefix).ToArray();
+        var cand30 = observation.Samples.Values.Where(x => x.Candidate30 && !state.Suppressed.Contains(x.Prefix)).Select(x => x.Prefix).ToArray();
+        var cand60 = observation.Samples.Values.Where(x => x.Candidate60 && !state.Suppressed.Contains(x.Prefix)).Select(x => x.Prefix).ToArray();
         // Path failures invalidate only the dependent branches, never the independent fast detector.
-        var (paths20, ok20) = await Paths(20, slow);
-        var (paths60, ok60) = await Paths(60, longer);
+        var (paths30, ok30) = await Paths(30, cand30);
+        var (paths60, ok60) = await Paths(60, cand60);
         var findings = new List<AbuseFinding>();
         foreach (var sample in observation.Samples.Values)
         {
-            var path20 = paths20.GetValueOrDefault(sample.Prefix);
+            var path30 = paths30.GetValueOrDefault(sample.Prefix);
             var path60 = paths60.GetValueOrDefault(sample.Prefix);
-            var a = sample.Slow(20) && Matches(path20, sample.Window(20));
-            var b = sample.Slow(60) && Matches(path60, sample.Window(60));
+            var matched30 = Consistent(path30, sample.Window(30)) ? path30!.Matched30(sample.Prefix) : [];
+            var matched60 = Consistent(path60, sample.Window(60)) ? path60!.Matched60(sample.Prefix) : [];
+            var a = sample.Candidate30 && matched30.Count > 0;
+            var b = sample.Candidate60 && matched60.Count > 0;
             var c = sample.Fast;
             if (store.Step(sample.Prefix, minute, a, b, c) && !state.Suppressed.Contains(sample.Prefix))
-                findings.Add(new AbuseFinding(sample, c ? "high request volume" : a ? "steady repeated downloads" : "persistent repeated downloads", a ? path20 : b ? path60 : null));
+            {
+                var reason = c
+                    ? FloodReason
+                    : a
+                        ? path30!.HasSubnetVampire30(sample.Prefix) ? SubnetVampire30Reason : Loop30Reason
+                        : SlowSubnetVampire60Reason;
+                findings.Add(new AbuseFinding(sample, reason, c ? null : a ? path30 : path60, c ? [] : a ? matched30 : matched60));
+            }
         }
         observation.Validate(clock.GetUtcNow());
         var queued = state.Outbox.SelectMany(x => x.Subjects).ToHashSet(StringComparer.Ordinal);
@@ -125,7 +163,7 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
         store.Save();
         IReadOnlyList<AbuseImpact> impacts = [];
         var impactOk = true;
-        if (state.Subjects.Count > 0 && !state.Subjects.All(x => observation.For(x).Recovered))
+        if (state.Subjects.Count > 0 && (findings.Count > 0 || !state.Subjects.All(x => observation.For(x).Recovered)))
         {
             try { impacts = await db.AbuseImpacts(observation.Through, state.Subjects, ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -227,12 +265,12 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
             observation.Validate(clock.GetUtcNow());
             if (!Closed(current))
             {
-                if (state.Subjects.Count > 0 && state.Subjects.All(x => observation.For(x).Recovered) && state.Outbox.Count == 0)
+                if (state.Subjects.Count > 0 && findings.Count == 0 && state.Subjects.All(x => observation.For(x).Recovered) && state.Outbox.Count == 0)
                 {
                     await api.MitigateIncidentAsync(current.IncidentId, new MitigateIncidentRequest
                     {
                         Version = current.Version,
-                        Reason = $"Abnormal activity on {settings.Server} has subsided. Every tracked source stayed below 12.5 kB/s and 150 requests/minute for ten complete minutes of fresh logs. This includes traffic stopping after a block; it does not verify whether a block was applied. The incident is mitigated; final resolution remains manual."
+                        Reason = $"Abnormal activity on {settings.Server} has subsided. Every tracked source stayed below 3.3 kB/s and 60 requests/minute for ten complete minutes of fresh logs. This includes traffic stopping after a block; it does not verify whether a block was applied. The incident is mitigated; final resolution remains manual."
                     }).WaitAsync(ct);
                     state.Incident = null; state.Level = ""; state.Subjects.Clear(); store.BreakSequences();
                 }
@@ -249,7 +287,7 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
 
         void Queue(HashSet<string> subjects, IReadOnlyList<AbuseImpact> impact)
         {
-            var window = findings.Count == 0 ? 5 : findings.Max(x => x.Reason == "high request volume" ? 5 : x.Reason == "steady repeated downloads" ? 20 : 60);
+            var window = findings.Count == 0 ? 5 : findings.Max(WindowMinutes);
             var sites = TargetSites(findings, impact);
             var report = new CreateIncidentRequest
             {
@@ -263,7 +301,7 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
             state.Outbox.Add(new AbuseDelivery { Payload = JsonConvert.SerializeObject(report), Subjects = subjects });
         }
         store.Save();
-        if (!ok20 || !ok60 || !impactOk) throw new InvalidOperationException("Some abuse evidence queries were unavailable.");
+        if (!ok30 || !ok60 || !impactOk) throw new InvalidOperationException("Some abuse evidence queries were unavailable.");
         log.LogInformation("Abuse scan completed for {Count} source groups on {Server}", observation.Samples.Count, settings.Server);
 
         async Task<(IReadOnlyDictionary<string, AbusePaths>, bool)> Paths(int length, string[] sources)
@@ -278,8 +316,8 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
         }
     }
 
-    private static bool Matches(AbusePaths? paths, AbuseWindow sample) => paths is { Repeated: true } &&
-        paths.Requests == sample.Requests && paths.Bytes == sample.Bytes;
+    private static bool Consistent(AbusePaths? paths, AbuseWindow sample) =>
+        paths != null && paths.Requests == sample.Requests && paths.Bytes == sample.Bytes;
 
     private async Task<IReadOnlyList<IncidentDetails>> Active(CancellationToken ct)
     {
@@ -304,8 +342,9 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
         if (incident.Metadata.Value<string>("source") != settings.AbuseSource || incident.Metadata.Value<string>("server") != settings.Server ||
             incident.Metadata.Value<string>("scope") != store.Scope || incident.ReceivedAtUtc == default || incident.ReceivedAtUtc > clock.GetUtcNow().AddMinutes(1))
             throw new InvalidDataException("Abuse incident identity mismatch.");
-        var subjects = incident.Metadata["evidence"]?["subjects"]?.ToObject<string[]>()
+        var rawSubjects = incident.Metadata["evidence"]?["subjects"]?.ToObject<string[]>()
             ?? throw new InvalidDataException("Missing abuse incident subjects.");
+        var subjects = rawSubjects.Select(AbuseSources.NormalizeLegacy).Distinct(StringComparer.Ordinal).ToArray();
         if (subjects.Length == 0 || subjects.Any(x => !AbuseSources.Included(x, settings))) throw new InvalidDataException("Invalid abuse incident subjects.");
         store.State.Incident = incident.IncidentId;
         store.State.Level = incident.Level;
@@ -315,7 +354,8 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
     private bool Closed(IncidentDetails incident)
     {
         if (incident.Status is not ("mitigated" or "resolved")) return false;
-        var subjects = incident.Metadata["evidence"]!["subjects"]!.ToObject<string[]>()!;
+        var subjects = incident.Metadata["evidence"]!["subjects"]!.ToObject<string[]>()!
+            .Select(AbuseSources.NormalizeLegacy).Distinct(StringComparer.Ordinal).ToArray();
         store.State.Suppressed.UnionWith(subjects);
         store.State.Subjects.ExceptWith(subjects);
         store.State.Incident = null;
@@ -326,24 +366,38 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
     private JObject Evidence(AbuseObservation observation, IReadOnlyList<AbuseFinding> findings, IReadOnlyList<AbuseImpact> impacts) => new()
     {
         ["through"] = observation.Through, ["subjects"] = JArray.FromObject(store.State.Subjects.Order(StringComparer.Ordinal)),
-        ["sources"] = JArray.FromObject(findings.OrderByDescending(x => x.Sample.Window(20).Bytes).Take(10).Select(x => new
+        ["sources"] = JArray.FromObject(findings.OrderByDescending(x => x.Sample.Window(30).Bytes).Take(10).Select(x => new
         {
-            prefix = x.Sample.Prefix, reason = x.Reason, twenty = x.Sample.Window(20), five = x.Sample.Window(5),
-            paths = x.Paths?.Top.Select(y => new { host = Uri.CheckHostName(y.Host) == UriHostNameType.Dns ? y.Host : "(other host)",
-                path = new string(y.Path.Where(c => !char.IsControl(c)).Take(240).ToArray()), y.Requests, y.Bytes })
+            prefix = x.Sample.Prefix, reason = x.Reason, thirty = x.Sample.Window(30), sixty = x.Sample.Window(60), five = x.Sample.Window(5),
+            paths = LeadingPaths(x).Take(10).Select(y => new
+            {
+                host = Uri.CheckHostName(y.Host) == UriHostNameType.Dns ? y.Host : "(other host)",
+                path = new string(y.Path.Where(c => !char.IsControl(c)).Take(240).ToArray()),
+                y.Requests, y.Bytes, y.DistinctIps, y.Get200Minutes, y.ActiveSlots, y.Get200Requests, y.Get200Bytes,
+                copies = Math.Round(y.Copies, 1)
+            })
         })),
         ["impact"] = JArray.FromObject(impacts.Where(x => x.Confirmed))
     };
 
-    private static int WindowMinutes(AbuseFinding finding) => finding.Reason == "high request volume" ? 5 :
-        finding.Reason == "steady repeated downloads" ? 20 : 60;
+    private static IReadOnlyList<AbusePath> LeadingPaths(AbuseFinding finding) =>
+        finding.MatchedPaths.Count > 0 ? finding.MatchedPaths : finding.Paths?.Top ?? [];
+
+    private static int WindowMinutes(AbuseFinding finding) => finding.Reason switch
+    {
+        FloodReason => 5,
+        SlowSubnetVampire60Reason => 60,
+        _ => 30
+    };
 
     private static IEnumerable<AbuseFinding> Largest(IReadOnlyList<AbuseFinding> findings) => findings
         .OrderByDescending(x => x.Sample.Window(WindowMinutes(x)).Bytes).ThenBy(x => x.Sample.Prefix, StringComparer.Ordinal);
 
     private static string[] TargetSites(IReadOnlyList<AbuseFinding> findings, IReadOnlyList<AbuseImpact> impacts) => findings
-        .SelectMany(x => x.Paths?.Top ?? []).OrderByDescending(x => x.Bytes).Select(x => x.Host)
-        .Concat(impacts.Where(x => x.Confirmed).Select(x => x.Host)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        .SelectMany(LeadingPaths).OrderByDescending(x => x.Get200Bytes).ThenByDescending(x => x.Bytes).Select(x => x.Host)
+        .Concat(impacts.Where(x => x.Confirmed).Select(x => x.Host))
+        .Where(x => Uri.CheckHostName(x) == UriHostNameType.Dns)
+        .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
     private string Title(IReadOnlyList<AbuseFinding> findings, IReadOnlyList<AbuseImpact> impacts)
     {
@@ -351,12 +405,12 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
         var sites = TargetSites(findings, impacts);
         var target = sites.Length > 0 ? $"{Display(sites[0], 60)}{(sites.Length > 1 ? $" (+{sites.Length - 1} sites)" : "")}: " : "";
         var behavior = impacts.Any(x => x.Confirmed) ? "HTTP activity with business impact" :
-            primary?.Reason == "high request volume" ? "Suspected request flood" : "Suspected repeated downloads";
+            primary?.Reason == FloodReason ? "Suspected request flood" : "Suspected repeated downloads";
         var text = $"[{Display(settings.Server, 40)}] {target}{behavior}";
         if (primary != null)
         {
             var window = primary.Sample.Window(WindowMinutes(primary));
-            text += primary.Reason == "high request volume"
+            text += primary.Reason == FloodReason
                 ? FormattableString.Invariant($": {window.Requests:N0} requests in 5 min from {primary.Sample.Prefix}")
                 : FormattableString.Invariant($": {window.Mean / 1000:F0} kB/s from {primary.Sample.Prefix}");
         }
@@ -374,7 +428,7 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
         text.AppendLine(sites.Length > 0
             ? $"TARGET SITES (observed): {string.Join(", ", sites.Take(5).Select(x => Display(x, 80)))}{(sites.Length > 5 ? $" (+{sites.Length - 5} more)" : "")}"
             : "TARGET SITES: Not collected in this scan; inspect tracked sources in Traffic V2 and incident metadata.");
-        foreach (var path in findings.SelectMany(x => x.Paths?.Top ?? []).OrderByDescending(x => x.Bytes)
+        foreach (var path in findings.SelectMany(LeadingPaths).OrderByDescending(x => x.Get200Bytes).ThenByDescending(x => x.Bytes)
                      .Select(x => $"{Display(x.Host, 80)}{Display(x.Path.Split('?')[0], 100)}").Distinct(StringComparer.Ordinal).Take(3))
             text.AppendLine($"TARGET PATH: {path}");
         text.AppendLine();
@@ -392,7 +446,7 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
         text.AppendLine($"Open {settings.Server}'s Grafana, Traffic V2, select Internet and the UTC time range below. Inspect the listed source addresses, sites and paths in the request logs. Check page speed and service errors before deciding whether to rate-limit or block it.");
         text.AppendLine("If review confirms abuse, manually block the source IP/CIDR using existing Clean Traffic at the affected public ingress. Guide: https://gitlab.aiursoft.com/anduin/clean-traffic");
         text.AppendLine("For persistent blocking, submit a reviewed MR adding the source to list in https://gitlab.aiursoft.com/anduin/ShameList-HackersIPs . Do not edit the GitHub mirror directly. After merge, verify GitMirror publication, run sudo -n /etc/cron.daily/auto-blacklist-update on the affected ingress, and verify set membership and firewall hits. Temporary ipset additions can be overwritten by refresh.");
-        text.AppendLine("Recovery: automatically mitigate after every tracked source stays below 12.5 kB/s and 150 requests/minute for ten fresh complete minutes, including after blocking. Missing logs do not count as recovery. Final resolution is manual.");
+        text.AppendLine("Recovery: automatically mitigate after every tracked source stays below 3.3 kB/s and 60 requests/minute for ten fresh complete minutes, including after blocking. Missing logs do not count as recovery. Final resolution is manual.");
         text.AppendLine();
         text.AppendLine("Observed activity (UTC; window start is not the exact attack onset)");
         foreach (var finding in Largest(findings).Take(2))
@@ -400,17 +454,16 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
             var window = finding.Sample.Window(WindowMinutes(finding));
             var total = observation.Samples.Values.Sum(x => (double)x.Window(window.Minutes).Bytes);
             var share = total > 0 ? FormattableString.Invariant($"; {100.0 * window.Bytes / total:F1}% of monitored public response bytes") : "";
-            var behavior = finding.Reason == "high request volume" ? "high request volume" :
-                finding.Reason == "steady repeated downloads" ? "repeated downloads with little variation" : "persistent repeated downloads";
-            text.AppendLine(FormattableString.Invariant($"{finding.Sample.Prefix}: {behavior}."));
+            text.AppendLine(FormattableString.Invariant($"{finding.Sample.Prefix}: {finding.Reason}."));
             text.AppendLine(FormattableString.Invariant($"  {observation.Through.AddMinutes(-window.Minutes):yyyy-MM-dd HH:mm} to {observation.Through:yyyy-MM-dd HH:mm} UTC ({window.Minutes} min): {window.Mean / 1000:F1} kB/s average, {window.Bytes / 1_000_000.0:F1} MB sent, {window.Requests:N0} requests{share}."));
-            if (finding.Reason != "high request volume")
-                text.AppendLine($"  Sustained activity in {window.ActiveMinutes}/{window.Minutes} minutes; repeated paths ignore query strings.");
+            if (finding.Reason != FloodReason)
+                text.AppendLine($"  Sustained GET/HEAD 200 activity in {window.Get200Minutes}/{window.Minutes} minutes; repeated paths ignore query strings.");
             if (finding.Paths is { } paths)
             {
-                text.AppendLine($"  Leading paths by response bytes ({paths.Distinct} distinct site/path pairs):");
-                foreach (var path in paths.Top.OrderByDescending(x => x.Bytes).Take(2))
-                    text.AppendLine(FormattableString.Invariant($"    {Display(path.Host, 60)}{Display(path.Path.Split('?')[0], 80)}: {path.Requests:N0} requests, {path.Bytes / 1_000_000.0:F1} MB"));
+                text.AppendLine($"  Leading paths ({paths.Distinct} distinct site/path pairs):");
+                foreach (var path in LeadingPaths(finding).OrderByDescending(x => x.Get200Bytes).ThenByDescending(x => x.Bytes).Take(3))
+                    text.AppendLine(FormattableString.Invariant(
+                        $"    {Display(path.Host, 60)}{Display(path.Path.Split('?')[0], 80)}: {path.Get200Requests:N0} GET-200 (~{path.Copies:F0} copies) from {path.DistinctIps} IPs in {path.Get200Minutes}m, {path.Bytes / 1_000_000.0:F1} MB"));
             }
             else text.AppendLine("  Leading paths were not collected for this request-volume finding; inspect the source in Traffic V2.");
         }
@@ -422,7 +475,8 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
             text.AppendLine("Business impact evidence (last 5 minutes)");
             foreach (var impact in confirmed.Take(2))
             {
-                text.AppendLine(FormattableString.Invariant($"{Display(impact.Host, 80)}: {impact.SourceErrors:N0}/{impact.SourceRequests:N0} requests from tracked sources returned 5xx; these account for {(impact.AllErrors > 0 ? 100.0 * impact.SourceErrors / impact.AllErrors : 0):F1}% of this site's 5xx."));
+                var errorShare = impact.AllErrors > 0 ? 100.0 * impact.SourceErrors / impact.AllErrors : 0;
+                text.AppendLine(FormattableString.Invariant($"{Display(impact.Host, 80)}: {impact.SourceErrors:N0}/{impact.SourceRequests:N0} requests from tracked sources returned 5xx; these account for {errorShare:F1}% of this site's 5xx."));
                 if (impact.OtherRequests >= 20 && impact.BaselineRequests >= 20 && impact.BaselineP95 > 0)
                     text.AppendLine(FormattableString.Invariant($"  Other visitors' p95 response time: {impact.OtherP95 / 1000:F2} s, versus {impact.BaselineP95 / 1000:F2} s baseline ({impact.OtherRequests}/{impact.BaselineRequests} samples)."));
             }
