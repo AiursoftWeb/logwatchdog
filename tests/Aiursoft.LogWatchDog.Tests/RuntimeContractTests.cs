@@ -17,6 +17,7 @@ public sealed class RuntimeContractTests
         environment.Set("DATA_DIRECTORY", environment.DirectoryPath);
         environment.Set("HTTP_ABUSE_ENABLED", null);
         environment.Set("HTTP_ABUSE_EXCLUDED_SOURCE_CIDRS", null);
+        environment.Set("QUIET_LOG_TOLERANCE_MINUTES", null);
         File.Delete(Program.HealthFile);
         File.Delete(AbuseScanner.HealthFile);
     }
@@ -125,5 +126,52 @@ public sealed class RuntimeContractTests
         await File.WriteAllTextAsync(Program.HealthFile, "test");
         File.SetLastWriteTimeUtc(Program.HealthFile, DateTime.UtcNow.AddMinutes(minutes));
         Assert.AreEqual(1, await Program.Main(["--healthcheck"]));
+    }
+
+    [TestMethod]
+    public void QuietLogToleranceDefaultsAndValidatesOverrides()
+    {
+        Assert.AreEqual(Settings.DefaultQuietLogToleranceMinutes, Settings.Load().QuietLogToleranceMinutes);
+
+        environment.Set("QUIET_LOG_TOLERANCE_MINUTES", "0");
+        Assert.AreEqual(0, Settings.Load().QuietLogToleranceMinutes);
+
+        environment.Set("QUIET_LOG_TOLERANCE_MINUTES", "15");
+        Assert.AreEqual(15, Settings.Load().QuietLogToleranceMinutes);
+
+        environment.Set("QUIET_LOG_TOLERANCE_MINUTES", "60");
+        Assert.AreEqual(60, Settings.Load().QuietLogToleranceMinutes);
+    }
+
+    [TestMethod]
+    [DataRow("abc")]
+    [DataRow("-1")]
+    [DataRow("61")]
+    public void InvalidQuietLogToleranceIsRejected(string raw)
+    {
+        environment.Set("QUIET_LOG_TOLERANCE_MINUTES", raw);
+        Assert.ThrowsExactly<InvalidOperationException>(() => Settings.Load());
+    }
+
+    [TestMethod]
+    public void QuietWithinToleranceDistinguishesQuietTrafficFromStaleCollection()
+    {
+        var cutoff = new DateTimeOffset(2026, 12, 7, 15, 29, 0, TimeSpan.Zero);
+
+        // Fresh minute (latest >= cutoff) is handled by the normal scan path, not quiet tolerance.
+        Assert.IsFalse(Program.IsQuietWithinTolerance(cutoff, cutoff, 10));
+        Assert.IsFalse(Program.IsQuietWithinTolerance(cutoff.AddSeconds(15), cutoff, 10));
+
+        // Low-traffic quiet gaps within tolerance keep liveness alive without assuming recovery.
+        Assert.IsTrue(Program.IsQuietWithinTolerance(cutoff.AddSeconds(-30), cutoff, 10));
+        Assert.IsTrue(Program.IsQuietWithinTolerance(cutoff.AddMinutes(-4), cutoff, 10));
+        Assert.IsTrue(Program.IsQuietWithinTolerance(cutoff.AddMinutes(-10), cutoff, 10));
+
+        // Beyond tolerance or epoch zero (empty ClickHouse max(ts)) is truly stale.
+        Assert.IsFalse(Program.IsQuietWithinTolerance(cutoff.AddMinutes(-10).AddSeconds(-1), cutoff, 10));
+        Assert.IsFalse(Program.IsQuietWithinTolerance(DateTimeOffset.UnixEpoch, cutoff, 10));
+
+        // Explicit 0 disables quiet tolerance.
+        Assert.IsFalse(Program.IsQuietWithinTolerance(cutoff.AddSeconds(-30), cutoff, 0));
     }
 }

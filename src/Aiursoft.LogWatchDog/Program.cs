@@ -1,3 +1,4 @@
+using System.Globalization;
 using Aiursoft.AlertCenter.SDK;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -16,6 +17,11 @@ internal static class Program
         // after its boundary so consecutive evidence never repeats a minute.
         return next - now + TimeSpan.FromMilliseconds(100);
     }
+
+    internal static bool IsQuietWithinTolerance(DateTimeOffset latest, DateTimeOffset cutoff, int toleranceMinutes) =>
+        toleranceMinutes > 0 &&
+        latest < cutoff &&
+        latest >= cutoff.AddMinutes(-toleranceMinutes);
 
     public static async Task<int> Main(string[] args)
     {
@@ -52,8 +58,11 @@ internal static class Program
 
 internal sealed record Settings(string Server, string[] Hosts, string ConnectionString, string AlertCenterUrl, string AlertCenterKey, string DataDirectory)
 {
+    internal const int DefaultQuietLogToleranceMinutes = 10;
+
     internal bool AllHosts => Hosts is ["*"];
     internal bool AbuseEnabled { get; init; }
+    internal int QuietLogToleranceMinutes { get; init; } = DefaultQuietLogToleranceMinutes;
     internal System.Net.IPNetwork[] AbuseExcludedSources { get; init; } = [];
     internal string AbuseSource => $"caddy-abuse:v1:{Server}";
     internal static bool AbuseIsEnabled => Environment.GetEnvironmentVariable("HTTP_ABUSE_ENABLED") is not { Length: > 0 } value
@@ -75,10 +84,16 @@ internal sealed record Settings(string Server, string[] Hosts, string Connection
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") ||
             uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0)
             throw new InvalidOperationException("ALERTCENTER_URL must be an HTTP(S) endpoint without credentials, query or fragment.");
+        var quietTolerance = Environment.GetEnvironmentVariable("QUIET_LOG_TOLERANCE_MINUTES") is not { Length: > 0 } rawTolerance
+            ? DefaultQuietLogToleranceMinutes
+            : int.TryParse(rawTolerance.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsedTolerance) && parsedTolerance is >= 0 and <= 60
+                ? parsedTolerance
+                : throw new InvalidOperationException("Invalid QUIET_LOG_TOLERANCE_MINUTES.");
         return new Settings(server, hosts, Required("CLICKHOUSE_CONNECTION_STRING"), endpoint.TrimEnd('/'),
             Required("ALERTCENTER_API_KEY"), Environment.GetEnvironmentVariable("DATA_DIRECTORY") ?? "/data")
         {
             AbuseEnabled = AbuseIsEnabled,
+            QuietLogToleranceMinutes = quietTolerance,
             AbuseExcludedSources = (Environment.GetEnvironmentVariable("HTTP_ABUSE_EXCLUDED_SOURCE_CIDRS") ?? "")
                 .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
                 .Select(x => System.Net.IPNetwork.TryParse(x, out var network) &&
@@ -104,12 +119,30 @@ internal sealed class Scanner(IServiceScopeFactory scopes, StateStore store, His
                 var recent = await db.Recent(cutoff, stoppingToken);
                 // Recent source traffic is required even when all monitored hosts are quiet.
                 if (recent.Latest < cutoff)
-                    throw new InvalidOperationException("Request log collection is stale.");
-                await history.Refresh(db, DateTimeOffset.FromUnixTimeSeconds(minute * 60), stoppingToken);
-                var reporter = scope.ServiceProvider.GetRequiredService<Reporter>();
-                var count = await reporter.Scan(recent, history, minute, cutoff, stoppingToken);
-                await File.WriteAllTextAsync(Program.HealthFile, now.ToString("O"), stoppingToken);
-                log.LogInformation("Scan completed for {Count} hosts on {Server}", count, settings.Server);
+                {
+                    store.BreakSequences();
+                    if (Program.IsQuietWithinTolerance(recent.Latest, cutoff, settings.QuietLogToleranceMinutes))
+                    {
+                        await File.WriteAllTextAsync(Program.HealthFile, now.ToString("O"), stoppingToken);
+                        log.LogInformation(
+                            "No new request logs after {Cutoff:O} on {Server} (latest {Latest:O}); holding sequences without assuming recovery",
+                            cutoff, settings.Server, recent.Latest);
+                    }
+                    else
+                    {
+                        log.LogWarning(
+                            "Request log collection is stale on {Server} (latest {Latest:O}, cutoff {Cutoff:O}); no healthy evidence retained",
+                            settings.Server, recent.Latest, cutoff);
+                    }
+                }
+                else
+                {
+                    await history.Refresh(db, DateTimeOffset.FromUnixTimeSeconds(minute * 60), stoppingToken);
+                    var reporter = scope.ServiceProvider.GetRequiredService<Reporter>();
+                    var count = await reporter.Scan(recent, history, minute, cutoff, stoppingToken);
+                    await File.WriteAllTextAsync(Program.HealthFile, now.ToString("O"), stoppingToken);
+                    log.LogInformation("Scan completed for {Count} hosts on {Server}", count, settings.Server);
+                }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)

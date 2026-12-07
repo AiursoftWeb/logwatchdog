@@ -18,12 +18,22 @@ internal sealed partial class RequestLog
 
     internal async Task<AbuseObservation> AbuseRecent(DateTimeOffset through, CancellationToken ct)
     {
-        var parameters = AbuseParameters(through, 60);
+        var lookbackMinutes = Math.Max(1, settings.QuietLogToleranceMinutes);
+        var latestParams = new Dictionary<string, object?>
+        {
+            ["from"] = through.AddMinutes(-lookbackMinutes).UtcDateTime,
+            ["latest"] = through.AddMinutes(1).UtcDateTime
+        };
         var latest = await QueryAsync("""
             SELECT toUnixTimestamp(max(ts)) FROM logs.caddy_requests
-            WHERE ts >= {through:DateTime} AND ts < {latest:DateTime}
+            WHERE ts >= {from:DateTime} AND ts < {latest:DateTime}
             SETTINGS readonly=1, max_threads=1, max_execution_time=15
-            """, r => Convert.ToInt64(r.GetValue(0), CultureInfo.InvariantCulture), parameters).WaitAsync(ct);
+            """, r => Convert.ToInt64(r.GetValue(0), CultureInfo.InvariantCulture), latestParams).WaitAsync(ct);
+        var latestTime = DateTimeOffset.FromUnixTimeSeconds(latest.Single());
+        if (latestTime < through)
+            return new AbuseObservation(through, latestTime, new Dictionary<string, AbuseSample>());
+
+        var parameters = AbuseParameters(through, 60);
         var rows = await QueryAsync($$"""
             SELECT toUnixTimestamp(toStartOfMinute(ts)), {{AbusePrefixSql}}, count(), sum(bytes_sent),
                    uniqExact(toStartOfInterval(ts, INTERVAL 10 SECOND)), countIf(status >= 500 AND status < 600)
@@ -44,7 +54,7 @@ internal sealed partial class RequestLog
             throw new InvalidDataException("Invalid abuse minute buckets.");
         var samples = rows.Where(x => AbuseSources.Included(x.Prefix, settings)).GroupBy(x => x.Prefix)
             .ToDictionary(x => x.Key, x => new AbuseSample(x.Key, through, x.Select(y => y.Minute).ToArray()));
-        return new AbuseObservation(through, DateTimeOffset.FromUnixTimeSeconds(latest.Single()), samples);
+        return new AbuseObservation(through, latestTime, samples);
     }
 
     internal async Task<IReadOnlyDictionary<string, AbusePaths>> AbusePaths(DateTimeOffset through, int minutes,

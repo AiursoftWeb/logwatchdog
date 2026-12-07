@@ -444,7 +444,7 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
 
 }
 
-internal sealed class AbuseScanner(IServiceScopeFactory scopes, AbuseStore store, TimeProvider clock, ILogger<AbuseScanner> log) : BackgroundService
+internal sealed class AbuseScanner(IServiceScopeFactory scopes, AbuseStore store, Settings settings, TimeProvider clock, ILogger<AbuseScanner> log) : BackgroundService
 {
     internal const string HealthFile = "/tmp/http-abuse-bridge-health";
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -459,8 +459,28 @@ internal sealed class AbuseScanner(IServiceScopeFactory scopes, AbuseStore store
             {
                 await using var scope = scopes.CreateAsyncScope();
                 var observation = await scope.ServiceProvider.GetRequiredService<RequestLog>().AbuseRecent(cutoff, budget.Token);
-                await scope.ServiceProvider.GetRequiredService<AbuseReporter>().Scan(observation, minute, budget.Token);
-                await File.WriteAllTextAsync(HealthFile, clock.GetUtcNow().ToString("O"), stoppingToken);
+                if (observation.Latest < cutoff)
+                {
+                    store.BreakSequences();
+                    if (Program.IsQuietWithinTolerance(observation.Latest, cutoff, settings.QuietLogToleranceMinutes))
+                    {
+                        await File.WriteAllTextAsync(HealthFile, clock.GetUtcNow().ToString("O"), stoppingToken);
+                        log.LogInformation(
+                            "No new request logs after {Cutoff:O} on {Server} for abuse scan (latest {Latest:O}); holding sequences without assuming recovery",
+                            cutoff, settings.Server, observation.Latest);
+                    }
+                    else
+                    {
+                        log.LogWarning(
+                            "Abuse scan request log collection is stale on {Server} (latest {Latest:O}, cutoff {Cutoff:O}); no recovery evidence assumed",
+                            settings.Server, observation.Latest, cutoff);
+                    }
+                }
+                else
+                {
+                    await scope.ServiceProvider.GetRequiredService<AbuseReporter>().Scan(observation, minute, budget.Token);
+                    await File.WriteAllTextAsync(HealthFile, clock.GetUtcNow().ToString("O"), stoppingToken);
+                }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)

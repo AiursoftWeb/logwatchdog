@@ -34,13 +34,17 @@ internal sealed partial class RequestLog(Settings settings) : ClickhouseDbContex
 
     internal async Task<RecentLog> Recent(DateTimeOffset cutoff, CancellationToken ct)
     {
+        var lookbackMinutes = Math.Max(3, settings.QuietLogToleranceMinutes);
         var latest = await QueryAsync("""
             SELECT toUnixTimestamp(max(ts)) FROM logs.caddy_requests
             WHERE ts >= {from:DateTime} AND ts < {through:DateTime}
             SETTINGS readonly=1, max_threads=1, max_execution_time=15
             """, r => Convert.ToInt64(r.GetValue(0), CultureInfo.InvariantCulture),
-            new Dictionary<string, object?> { ["from"] = cutoff.AddMinutes(-3).UtcDateTime, ["through"] = cutoff.AddMinutes(1).UtcDateTime }).WaitAsync(ct);
+            new Dictionary<string, object?> { ["from"] = cutoff.AddMinutes(-lookbackMinutes).UtcDateTime, ["through"] = cutoff.AddMinutes(1).UtcDateTime }).WaitAsync(ct);
+        var latestTime = DateTimeOffset.FromUnixTimeSeconds(latest.Single());
+        if (latestTime < cutoff)
+            return new RecentLog(latestTime, []);
         var buckets = await Read(cutoff.AddMinutes(-15), cutoff, 60, ct);
-        return new RecentLog(DateTimeOffset.FromUnixTimeSeconds(latest.Single()), buckets);
+        return new RecentLog(latestTime, buckets);
     }
 }
