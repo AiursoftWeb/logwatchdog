@@ -289,11 +289,12 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
         {
             var window = findings.Count == 0 ? 5 : findings.Max(WindowMinutes);
             var sites = TargetSites(findings, impact);
+            var windowStart = observation.Through.AddMinutes(-window);
             var report = new CreateIncidentRequest
             {
                 ReportId = Guid.NewGuid(), Level = impact.Any(x => x.Confirmed) ? "sev2" : "sev3", Title = Title(findings, impact),
-                Content = Describe(observation, findings, impact), OccurredAtUtc = observation.Through.AddMinutes(-window),
-                InvestigateUrl = sites.Length > 0 ? $"https://{sites[0]}" : null,
+                Content = Describe(observation, findings, impact), OccurredAtUtc = windowStart,
+                InvestigateUrl = BuildInvestigateUrl(settings.GrafanaTrafficDashboardUrl, windowStart, observation.Through, sites),
                 ReferenceUrl = "https://worknote.aiursoft.com/AlertRunbooks/CaddyHttpAndTrafficAnomalies.html",
                 Metadata = new JObject { ["source"] = settings.AbuseSource, ["server"] = settings.Server,
                     ["scope"] = store.Scope, ["kind"] = "request-abuse", ["evidence"] = Evidence(observation, findings, impact) }
@@ -393,6 +394,42 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
     private static IEnumerable<AbuseFinding> Largest(IReadOnlyList<AbuseFinding> findings) => findings
         .OrderByDescending(x => x.Sample.Window(WindowMinutes(x)).Bytes).ThenBy(x => x.Sample.Prefix, StringComparer.Ordinal);
 
+    internal static string? BuildInvestigateUrl(string? dashboardUrl, DateTimeOffset fromUtc, DateTimeOffset toUtc, string[] sites)
+    {
+        if (string.IsNullOrWhiteSpace(dashboardUrl))
+            return sites.Length > 0 ? $"https://{sites[0]}" : null;
+
+        var trimmed = dashboardUrl.Trim();
+        var uri = new Uri(trimmed, UriKind.Absolute);
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = pair.IndexOf('=');
+            var rawKey = eq >= 0 ? pair[..eq] : pair;
+            if (!string.IsNullOrEmpty(rawKey))
+                existing.Add(Uri.UnescapeDataString(rawKey));
+        }
+
+        var additions = new List<string>(4);
+        if (!existing.Contains("from"))
+            additions.Add(FormattableString.Invariant($"from={fromUtc.ToUnixTimeMilliseconds()}"));
+        if (!existing.Contains("to"))
+            additions.Add(FormattableString.Invariant($"to={toUtc.ToUnixTimeMilliseconds()}"));
+        if (!existing.Contains("timezone"))
+            additions.Add("timezone=utc");
+        if (!existing.Contains("var-Network"))
+            additions.Add("var-Network=Internet");
+
+        if (additions.Count == 0)
+            return trimmed;
+
+        var separator = string.IsNullOrEmpty(uri.Query)
+            ? "?"
+            : (trimmed.EndsWith('&') || trimmed.EndsWith('?') ? "" : "&");
+        var combined = trimmed + separator + string.Join('&', additions);
+        return combined.Length <= 2048 ? combined : trimmed;
+    }
+
     private static string[] TargetSites(IReadOnlyList<AbuseFinding> findings, IReadOnlyList<AbuseImpact> impacts) => findings
         .SelectMany(LeadingPaths).OrderByDescending(x => x.Get200Bytes).ThenByDescending(x => x.Bytes).Select(x => x.Host)
         .Concat(impacts.Where(x => x.Confirmed).Select(x => x.Host))
@@ -444,8 +481,8 @@ internal sealed class AbuseReporter(AlertCenterApiClient api, Settings settings,
         text.AppendLine();
         text.AppendLine("What to check");
         text.AppendLine($"Open {settings.Server}'s Grafana, Traffic V2, select Internet and the UTC time range below. Inspect the listed source addresses, sites and paths in the request logs. Check page speed and service errors before deciding whether to rate-limit or block it.");
-        text.AppendLine("If review confirms abuse, manually block the source IP/CIDR using existing Clean Traffic at the affected public ingress. Guide: https://gitlab.aiursoft.com/anduin/clean-traffic");
-        text.AppendLine("For persistent blocking, submit a reviewed MR adding the source to list in https://gitlab.aiursoft.com/anduin/ShameList-HackersIPs . Do not edit the GitHub mirror directly. After merge, verify GitMirror publication, run sudo -n /etc/cron.daily/auto-blacklist-update on the affected ingress, and verify set membership and firewall hits. Temporary ipset additions can be overwritten by refresh.");
+        text.AppendLine("If review confirms abuse, block the source IP/CIDR immediately via DMS Clean Traffic: dms machine clean-traffic ban --machine-id <id> --cidr <source> --incident <incident-id> --kill-existing --reason \"...\" (revert with unban if needed).");
+        text.AppendLine("For persistent blocking, submit a reviewed MR adding the source to list in https://gitlab.aiursoft.com/anduin/ShameList-HackersIPs . Do not edit the GitHub mirror directly. After merge and GitMirror sync, run dms machine clean-traffic refresh and verify with dms machine clean-traffic test. Temporary ipset additions can be overwritten by refresh.");
         text.AppendLine("Recovery: automatically mitigate after every tracked source stays below 3.3 kB/s and 60 requests/minute for ten fresh complete minutes, including after blocking. Missing logs do not count as recovery. Final resolution is manual.");
         text.AppendLine();
         text.AppendLine("Observed activity (UTC; window start is not the exact attack onset)");
