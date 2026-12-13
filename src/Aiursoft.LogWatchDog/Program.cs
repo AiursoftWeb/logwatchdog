@@ -66,6 +66,7 @@ internal sealed record Settings(string Server, string[] Hosts, string Connection
     internal bool AbuseEnabled { get; init; }
     internal int QuietLogToleranceMinutes { get; init; } = DefaultQuietLogToleranceMinutes;
     internal System.Net.IPNetwork[] AbuseExcludedSources { get; init; } = [];
+    internal string? GrafanaTrafficDashboardUrl { get; init; }
     internal string AbuseSource => $"caddy-abuse:v1:{Server}";
     internal static bool AbuseIsEnabled => Environment.GetEnvironmentVariable("HTTP_ABUSE_ENABLED") is not { Length: > 0 } value
         ? false : bool.TryParse(value, out var enabled) ? enabled : throw new InvalidOperationException("Invalid HTTP_ABUSE_ENABLED.");
@@ -91,11 +92,13 @@ internal sealed record Settings(string Server, string[] Hosts, string Connection
             : int.TryParse(rawTolerance.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsedTolerance) && parsedTolerance is >= 0 and <= 60
                 ? parsedTolerance
                 : throw new InvalidOperationException("Invalid QUIET_LOG_TOLERANCE_MINUTES.");
+        var grafanaTrafficUrl = OptionalHttpUrl("GRAFANA_TRAFFIC_DASHBOARD_URL", 1800);
         return new Settings(server, hosts, Required("CLICKHOUSE_CONNECTION_STRING"), endpoint.TrimEnd('/'),
             Required("ALERTCENTER_API_KEY"), Environment.GetEnvironmentVariable("DATA_DIRECTORY") ?? "/data")
         {
             AbuseEnabled = AbuseIsEnabled,
             QuietLogToleranceMinutes = quietTolerance,
+            GrafanaTrafficDashboardUrl = grafanaTrafficUrl,
             AbuseExcludedSources = (Environment.GetEnvironmentVariable("HTTP_ABUSE_EXCLUDED_SOURCE_CIDRS") ?? "")
                 .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
                 .Select(x => System.Net.IPNetwork.TryParse(x, out var network) &&
@@ -103,6 +106,20 @@ internal sealed record Settings(string Server, string[] Hosts, string Connection
                      network.BaseAddress.AddressFamily == AddressFamily.InterNetworkV6 && network.PrefixLength <= 64)
                     ? network : throw new InvalidOperationException("Invalid HTTP_ABUSE_EXCLUDED_SOURCE_CIDRS.")).ToArray()
         };
+
+        static string? OptionalHttpUrl(string name, int maxLength)
+        {
+            var raw = Environment.GetEnvironmentVariable(name);
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            var trimmed = raw.Trim();
+            if (trimmed.Length > maxLength ||
+                !Uri.TryCreate(trimmed, UriKind.Absolute, out var parsed) ||
+                parsed.Scheme is not ("http" or "https") ||
+                parsed.UserInfo.Length != 0 ||
+                parsed.Fragment.Length != 0)
+                throw new InvalidOperationException($"{name} must be a valid HTTP(S) URL without credentials or fragment.");
+            return trimmed;
+        }
     }
 }
 

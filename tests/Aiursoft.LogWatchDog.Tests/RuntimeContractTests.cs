@@ -18,6 +18,7 @@ public sealed class RuntimeContractTests
         environment.Set("HTTP_ABUSE_ENABLED", null);
         environment.Set("HTTP_ABUSE_EXCLUDED_SOURCE_CIDRS", null);
         environment.Set("QUIET_LOG_TOLERANCE_MINUTES", null);
+        environment.Set("GRAFANA_TRAFFIC_DASHBOARD_URL", null);
         File.Delete(Program.HealthFile);
         File.Delete(AbuseScanner.HealthFile);
     }
@@ -173,5 +174,38 @@ public sealed class RuntimeContractTests
 
         // Explicit 0 disables quiet tolerance.
         Assert.IsFalse(Program.IsQuietWithinTolerance(cutoff.AddSeconds(-30), cutoff, 0));
+    }
+
+    [TestMethod]
+    public void GrafanaTrafficDashboardUrlDefaultsAndValidatesOverrides()
+    {
+        Assert.IsNull(Settings.Load().GrafanaTrafficDashboardUrl);
+
+        environment.Set("GRAFANA_TRAFFIC_DASHBOARD_URL", "   ");
+        Assert.IsNull(Settings.Load().GrafanaTrafficDashboardUrl);
+
+        environment.Set("GRAFANA_TRAFFIC_DASHBOARD_URL", " https://grafana.aiursoft.com/d/traffic-v2/traffic-v2 ");
+        Assert.AreEqual("https://grafana.aiursoft.com/d/traffic-v2/traffic-v2", Settings.Load().GrafanaTrafficDashboardUrl);
+
+        environment.Set("GRAFANA_TRAFFIC_DASHBOARD_URL", "https://grafana-proart.aiursoft.com/d/fet9bprvewlq9f/traffic-v2?orgId=1");
+        Assert.AreEqual("https://grafana-proart.aiursoft.com/d/fet9bprvewlq9f/traffic-v2?orgId=1", Settings.Load().GrafanaTrafficDashboardUrl);
+    }
+
+    [TestMethod]
+    [DataRow("not-a-url")]
+    [DataRow("ftp://grafana.aiursoft.com/d/traffic-v2")]
+    [DataRow("https://user:pass@grafana.aiursoft.com/d/traffic-v2")]
+    [DataRow("https://grafana.aiursoft.com/d/traffic-v2#panel-1")]
+    public void InvalidGrafanaTrafficDashboardUrlIsRejected(string raw)
+    {
+        environment.Set("GRAFANA_TRAFFIC_DASHBOARD_URL", raw);
+        Assert.ThrowsExactly<InvalidOperationException>(() => Settings.Load());
+    }
+
+    [TestMethod]
+    public void OverlongGrafanaTrafficDashboardUrlIsRejected()
+    {
+        environment.Set("GRAFANA_TRAFFIC_DASHBOARD_URL", "https://grafana.aiursoft.com/d/" + new string('a', 1800));
+        Assert.ThrowsExactly<InvalidOperationException>(() => Settings.Load());
     }
 }

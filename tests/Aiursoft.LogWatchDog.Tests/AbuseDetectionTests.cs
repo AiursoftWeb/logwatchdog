@@ -350,6 +350,89 @@ public sealed class AbuseDetectionTests
         Assert.AreEqual(0, reloadedStore.State.Suppressed.Count);
     }
 
+    [TestMethod]
+    public void BuildInvestigateUrlTargetsGrafanaTrafficDashboardWithUtcWindowAndInternetNetwork()
+    {
+        var from = new DateTimeOffset(2026, 12, 13, 18, 0, 0, TimeSpan.Zero);
+        var to = new DateTimeOffset(2026, 12, 13, 18, 30, 0, TimeSpan.Zero);
+
+        // Configured Grafana dashboard URL gets exact UTC epoch window and Network=Internet, even when no target sites were collected.
+        var grafanaUrl = AbuseReporter.BuildInvestigateUrl(
+            "https://grafana-proart.aiursoft.com/d/fet9bprvewlq9f/traffic-v2",
+            from, to, []);
+        Assert.AreEqual(
+            $"https://grafana-proart.aiursoft.com/d/fet9bprvewlq9f/traffic-v2?from={from.ToUnixTimeMilliseconds()}&to={to.ToUnixTimeMilliseconds()}&timezone=utc&var-Network=Internet",
+            grafanaUrl);
+
+        // Preserves existing query parameters without duplicating overridden keys.
+        var withQuery = AbuseReporter.BuildInvestigateUrl(
+            "https://grafana.aiursoft.com/d/abc/traffic-v2?orgId=1&var-Network=Global",
+            from, to, ["ollama.aiursoft.com"]);
+        Assert.AreEqual(
+            $"https://grafana.aiursoft.com/d/abc/traffic-v2?orgId=1&var-Network=Global&from={from.ToUnixTimeMilliseconds()}&to={to.ToUnixTimeMilliseconds()}&timezone=utc",
+            withQuery);
+
+        // Unset Grafana URL falls back to primary victim site or null.
+        Assert.AreEqual("https://ollama.aiursoft.com", AbuseReporter.BuildInvestigateUrl(null, from, to, ["ollama.aiursoft.com"]));
+        Assert.IsNull(AbuseReporter.BuildInvestigateUrl(null, from, to, []));
+    }
+
+    [TestMethod]
+    public async Task ReporterEmitsGrafanaInvestigateUrlReferenceUrlAndDmsGuidanceForFloodWithoutTargetSites()
+    {
+        using var env = new TestEnvironment();
+        var appId = Guid.NewGuid();
+        var settings = new Settings("global", ["*"], "", "https://alerts.example", $"{appId}.secret", env.DirectoryPath)
+        {
+            AbuseEnabled = true,
+            GrafanaTrafficDashboardUrl = "https://grafana.aiursoft.com/d/traffic-v2/traffic-v2"
+        };
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 13, 18, 10, 5, TimeSpan.Zero));
+        var store = new AbuseStore(settings);
+        var fakeDb = new FakeAbuseLog();
+        using var apiHandler = new FakeAbuseAlertApi(clock);
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddAlertCenterSdk(settings.AlertCenterUrl, settings.AlertCenterKey);
+        services.AddSingleton<IHttpClientFactory>(new SingleHandlerClientFactory(apiHandler));
+        await using var provider = services.BuildServiceProvider();
+        var api = provider.GetRequiredService<AlertCenterApiClient>();
+        var reporter = new AbuseReporter(api, settings, store, fakeDb, clock, NullLogger<AbuseReporter>.Instance);
+
+        const string flooder = "185.177.72.0/24";
+        var baseMinute = clock.GetUtcNow().ToUnixTimeSeconds() / 60;
+        DateTimeOffset lastThrough = default;
+
+        // 3 consecutive scans of a 5-minute request flood with no collected target sites.
+        for (var step = 0; step < 2; step++)
+        {
+            var scanMinute = baseMinute + step;
+            lastThrough = DateTimeOffset.FromUnixTimeSeconds((scanMinute - 1) * 60);
+            clock.AdvanceTo(lastThrough.AddMinutes(1).AddSeconds(5));
+
+            var rows = Enumerable.Range(1, 5)
+                .Select(j => new AbuseMinute(lastThrough.AddMinutes(-j).ToUnixTimeSeconds(), 2_500, 125_000, 1, 0, 2_500, 125_000))
+                .ToArray();
+            var obs = new AbuseObservation(lastThrough, lastThrough.AddSeconds(10),
+                new Dictionary<string, AbuseSample> { [flooder] = new(flooder, lastThrough, rows) });
+            await reporter.Scan(obs, scanMinute, CancellationToken.None);
+        }
+
+        Assert.AreEqual(1, apiHandler.Created.Count);
+        var created = apiHandler.Created[0];
+        var expectedFrom = lastThrough.AddMinutes(-5).ToUnixTimeMilliseconds();
+        var expectedTo = lastThrough.ToUnixTimeMilliseconds();
+        Assert.AreEqual(
+            $"https://grafana.aiursoft.com/d/traffic-v2/traffic-v2?from={expectedFrom}&to={expectedTo}&timezone=utc&var-Network=Internet",
+            created.InvestigateUrl);
+        Assert.AreEqual(
+            "https://worknote.aiursoft.com/AlertRunbooks/CaddyHttpAndTrafficAnomalies.html",
+            created.ReferenceUrl);
+        StringAssert.Contains(created.Content!, "dms machine clean-traffic ban");
+        StringAssert.Contains(created.Content!, "https://gitlab.aiursoft.com/anduin/ShameList-HackersIPs");
+        StringAssert.Contains(created.Content!, "dms machine clean-traffic refresh");
+    }
+
     private static void AssertNotAbusive(AbusePath path, bool isIPv6)
     {
         Assert.IsFalse(path.MatchesSubnetVampire30(isIPv6));
