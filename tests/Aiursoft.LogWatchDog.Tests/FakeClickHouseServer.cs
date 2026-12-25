@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Net;
 using System.Text;
 using Microsoft.AspNetCore.Builder;
@@ -114,23 +115,23 @@ internal sealed class FakeClickHouseServer : IAsyncDisposable
                         WriteString(ms, (string)row[i]);
                         break;
                     case "Int64":
-                        BinaryPrimitives.WriteInt64LittleEndian(buf, Convert.ToInt64(row[i]));
+                        BinaryPrimitives.WriteInt64LittleEndian(buf, Convert.ToInt64(row[i], CultureInfo.InvariantCulture));
                         ms.Write(buf[..8]);
                         break;
                     case "UInt64":
-                        BinaryPrimitives.WriteUInt64LittleEndian(buf, Convert.ToUInt64(row[i]));
+                        BinaryPrimitives.WriteUInt64LittleEndian(buf, Convert.ToUInt64(row[i], CultureInfo.InvariantCulture));
                         ms.Write(buf[..8]);
                         break;
                     case "Int32":
-                        BinaryPrimitives.WriteInt32LittleEndian(buf, Convert.ToInt32(row[i]));
+                        BinaryPrimitives.WriteInt32LittleEndian(buf, Convert.ToInt32(row[i], CultureInfo.InvariantCulture));
                         ms.Write(buf[..4]);
                         break;
                     case "UInt32":
-                        BinaryPrimitives.WriteUInt32LittleEndian(buf, Convert.ToUInt32(row[i]));
+                        BinaryPrimitives.WriteUInt32LittleEndian(buf, Convert.ToUInt32(row[i], CultureInfo.InvariantCulture));
                         ms.Write(buf[..4]);
                         break;
                     case "Float64":
-                        BinaryPrimitives.WriteDoubleLittleEndian(buf, Convert.ToDouble(row[i]));
+                        BinaryPrimitives.WriteDoubleLittleEndian(buf, Convert.ToDouble(row[i], CultureInfo.InvariantCulture));
                         ms.Write(buf[..8]);
                         break;
                     default:
